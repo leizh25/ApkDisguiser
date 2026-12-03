@@ -35,7 +35,8 @@ internal object ShellApk {
         require(app.id.length <= 223 && packagePattern.matches(app.id)) { "包名无效" }
         val directory = File(context.cacheDir, "apks").apply { mkdirs() }
         // Some system installers read the content URI after the activity result returns.
-        val cutoff = System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(1)
+        val generatedAt = System.currentTimeMillis()
+        val cutoff = generatedAt - java.util.concurrent.TimeUnit.DAYS.toMillis(1)
         directory.listFiles()?.filter { it.lastModified() < cutoff }?.forEach { it.delete() }
         val unsigned = File.createTempFile("shell-", ".zip", context.cacheDir)
         val signed = File.createTempFile("shell-", ".apk", directory)
@@ -61,6 +62,9 @@ internal object ShellApk {
                 zip.closeEntry()
                 zip.putNextEntry(ZipEntry("classes.dex"))
                 context.assets.open("classes.dex").use { it.copyTo(zip) }
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("assets/generated-at"))
+                zip.write(ByteBuffer.allocate(Long.SIZE_BYTES).putLong(generatedAt).array())
                 zip.closeEntry()
             }
             val config = ApkSigner.SignerConfig.Builder(

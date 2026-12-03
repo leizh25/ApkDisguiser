@@ -15,12 +15,22 @@ import android.view.Gravity;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.TimeUnit;
 
 
 public class UninstallActivity extends Activity {
     private static final long STARTED_AT = SystemClock.elapsedRealtime();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView runtime;
+    private TextView installTime;
+    private long generatedAt;
+    private String formattedInstallTime;
+    private long displayedDays = -1;
     private long computerDue;
     private boolean resultAcknowledged;
     private AlertDialog resultDialog;
@@ -60,13 +70,28 @@ public class UninstallActivity extends Activity {
 
 
         content.setBackgroundColor(0xfff8f7ff);
+        LinearLayout timingRow = new LinearLayout(this);
+        timingRow.setGravity(Gravity.TOP);
+        timingRow.setBackgroundColor(0xfff8f7ff);
+        timingRow.setPadding(dp(16), dp(8), dp(16), 0);
+        installTime = new TextView(this);
+        installTime.setTextSize(12);
+        installTime.setTextColor(0xff494567);
+        installTime.setPadding(0, 0, dp(8), 0);
+        timingRow.addView(installTime, new LinearLayout.LayoutParams(0, -2, 1f));
+        try (DataInputStream timestamp = new DataInputStream(getAssets().open("generated-at"))) {
+            generatedAt = timestamp.readLong();
+            formattedInstallTime = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT)
+                    .format(new Date(generatedAt));
+        } catch (IOException ignored) {
+            installTime.setVisibility(android.view.View.INVISIBLE);
+        }
         runtime = new TextView(this);
         runtime.setGravity(Gravity.END);
         runtime.setTextSize(12);
         runtime.setTextColor(0xff494567);
-        runtime.setBackgroundColor(0xfff8f7ff);
-        runtime.setPadding(dp(16), dp(8), dp(16), 0);
-        page.addView(runtime, new LinearLayout.LayoutParams(-1, -2));
+        timingRow.addView(runtime, new LinearLayout.LayoutParams(-2, -2));
+        page.addView(timingRow, new LinearLayout.LayoutParams(-1, -2));
 
         page.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         setContentView(page);
@@ -317,6 +342,13 @@ public class UninstallActivity extends Activity {
     }
 
     private void updateRuntime() {
+        if (formattedInstallTime != null) {
+            long days = TimeUnit.MILLISECONDS.toDays(Math.max(0, System.currentTimeMillis() - generatedAt));
+            if (days != displayedDays) {
+                installTime.setText("安装时间：" + formattedInstallTime + "\n已安装" + days + "天");
+                displayedDays = days;
+            }
+        }
         long millis = SystemClock.elapsedRealtime() - STARTED_AT;
         long seconds = millis / 1000;
         StringBuilder text = new StringBuilder();
