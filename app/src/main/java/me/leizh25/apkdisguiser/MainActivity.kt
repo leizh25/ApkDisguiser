@@ -13,13 +13,18 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.style.TextOverflow
 import android.graphics.Bitmap
@@ -37,6 +42,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
@@ -107,6 +116,8 @@ open class MainActivity : ComponentActivity() {
         }
     }
     private var uninstallTarget by mutableStateOf<CatalogApp?>(null)
+    private var systemUninstallIds = emptyList<String>()
+    private var systemUninstallIndex = 0
     private var records by mutableStateOf(emptyList<Record>())
     private var revision by mutableIntStateOf(0)
     private var busy by mutableStateOf(false)
@@ -114,6 +125,13 @@ open class MainActivity : ComponentActivity() {
     private val installer = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         refresh()
         busy = false
+    }
+    private val systemUninstaller = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        if (systemUninstallIndex < systemUninstallIds.size) {
+            systemUninstallIndex++
+            refresh()
+            launchNextSystemUninstall()
+        }
     }
 
     private val permissionScreen = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -192,7 +210,9 @@ open class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             storage.edit().remove("permissionSelection").apply()
         }
-        busy = storage.contains("permissionSelection")
+        systemUninstallIds = savedInstanceState?.getStringArrayList("systemUninstallIds").orEmpty()
+        systemUninstallIndex = savedInstanceState?.getInt("systemUninstallIndex") ?: 0
+        busy = storage.contains("permissionSelection") || systemUninstallIds.isNotEmpty()
         if (floatingSearch) {
             window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
         } else {
@@ -210,6 +230,12 @@ open class MainActivity : ComponentActivity() {
         rootGranted = storage.getBoolean("rootMode", false)
         embedIcon = storage.getBoolean("embedIcon", false)
         refresh()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putStringArrayList("systemUninstallIds", ArrayList(systemUninstallIds))
+        outState.putInt("systemUninstallIndex", systemUninstallIndex)
     }
 
     private fun refresh() {
@@ -349,6 +375,73 @@ open class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun uninstallSelected(apps: List<CatalogApp>, useRoot: Boolean) {
+        if (busy) return
+        val ids = apps.map { it.id }.filter { it != packageName && installed(it) }
+        if (ids.isEmpty()) {
+            refresh()
+            message = "所选应用已卸载"
+            return
+        }
+        busy = true
+        if (useRoot) {
+            lifecycleScope.launch {
+                try {
+                    uninstallInBackground(ids, RootPackages::uninstall)
+                    showBatchUninstallResult(ids)
+                } finally {
+                    busy = false
+                    refresh()
+                }
+            }
+        } else {
+            systemUninstallIds = ids
+            systemUninstallIndex = 0
+            launchNextSystemUninstall()
+        }
+    }
+
+    private suspend fun uninstallInBackground(ids: List<String>, uninstall: (String) -> Unit) {
+        for (id in ids) {
+            try {
+                withContext(Dispatchers.IO) { uninstall(id) }
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                android.util.Log.w("MainActivity", "卸载失败：$id", exception)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchNextSystemUninstall() {
+        // 等待当前系统卸载界面返回后，再处理下一项。
+        while (systemUninstallIndex < systemUninstallIds.size) {
+            val id = systemUninstallIds[systemUninstallIndex]
+            if (installed(id)) {
+                try {
+                    systemUninstaller.launch(Intent(Intent.ACTION_UNINSTALL_PACKAGE, packageUri(id))
+                        .putExtra(Intent.EXTRA_RETURN_RESULT, true))
+                    return
+                } catch (exception: Exception) {
+                    android.util.Log.w("MainActivity", "无法打开系统卸载界面：$id", exception)
+                }
+            }
+            systemUninstallIndex++
+        }
+        showBatchUninstallResult(systemUninstallIds)
+        systemUninstallIds = emptyList()
+        systemUninstallIndex = 0
+        busy = false
+        refresh()
+    }
+
+    private fun showBatchUninstallResult(ids: List<String>) {
+        val remaining = ids.count(::installed)
+        message = "已卸载 ${ids.size - remaining} 个应用" +
+            if (remaining > 0) "，$remaining 个应用未卸载" else ""
+    }
+
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     private fun Home() {
@@ -391,6 +484,42 @@ open class MainActivity : ComponentActivity() {
         val recordList = records
         val installedIds = remember(results, recordList, revision) {
             (results + recordList.map { it.app }).map { it.id }.distinct().filter(::installed).toSet()
+        }
+        val selectableIds = remember(recordList, installedIds) {
+            recordList.map { it.app.id }.filter { it != packageName && it in installedIds }.toSet()
+        }
+        var selectedIds by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+        val selected = selectedIds.intersect(selectableIds)
+        LaunchedEffect(selectableIds) {
+            if (selectedIds.size != selected.size) selectedIds = ArrayList(selected)
+        }
+        var batchUninstallTargets by remember { mutableStateOf(emptyList<CatalogApp>()) }
+        if (batchUninstallTargets.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { batchUninstallTargets = emptyList() },
+                title = { Text("确认批量卸载") },
+                text = {
+                    Column {
+                        Text("确定卸载选中的 ${batchUninstallTargets.size} 个应用？")
+                        if (!rootGranted) Text("系统会逐个要求确认卸载。")
+                        LazyColumn(Modifier.heightIn(max = 180.dp).padding(top = 8.dp)) {
+                            items(batchUninstallTargets, key = { it.id }) { app ->
+                                Text(app.name, modifier = Modifier.padding(vertical = 4.dp))
+                            }
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { batchUninstallTargets = emptyList() }) { Text("取消") }
+                },
+                confirmButton = {
+                    TextButton(enabled = !busy, onClick = {
+                        val targets = batchUninstallTargets
+                        batchUninstallTargets = emptyList()
+                        uninstallSelected(targets, rootGranted)
+                    }) { Text("卸载") }
+                }
+            )
         }
         uninstallTarget?.let { app ->
             AlertDialog(
@@ -590,6 +719,31 @@ open class MainActivity : ComponentActivity() {
                 if (busy || tab == 0 && status == SearchStatus.Loading) {
                     LinearProgressIndicator(Modifier.fillMaxWidth())
                 }
+                if (tab == 1 && recordList.isNotEmpty()) {
+                    val allSelected = selectableIds.isNotEmpty() && selected.size == selectableIds.size
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(
+                            enabled = !busy && selectableIds.isNotEmpty(),
+                            onClick = { selectedIds = if (allSelected) arrayListOf() else ArrayList(selectableIds) }
+                        ) { Text(if (allSelected) "取消全选" else "全选") }
+                        Text("已选 ${selected.size} 项", Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelLarge)
+                        UninstallButton(
+                            enabled = !busy && selected.isNotEmpty(),
+                            onClick = {
+                                batchUninstallTargets = recordList.map { it.app }.filter { it.id in selected }
+                            },
+                            label = "卸载已勾选",
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            modifier = Modifier
+                        )
+                    }
+                }
                 if (tab == 0 && results.isNotEmpty() || tab == 1 && recordList.isNotEmpty()) {
                     LazyColumn(
                         contentPadding = PaddingValues(vertical = 4.dp)
@@ -600,7 +754,16 @@ open class MainActivity : ComponentActivity() {
                             }
                         } else {
                             items(recordList, key = { it.app.id }) { record ->
-                                AppRow(record.app, record.app.id in installedIds, record.date)
+                                val id = record.app.id
+                                AppRow(
+                                    app = record.app,
+                                    installed = id in installedIds,
+                                    installedAt = record.date,
+                                    selected = id in selected,
+                                    onSelect = { checked ->
+                                        selectedIds = ArrayList(if (checked) selected + id else selected - id)
+                                    }
+                                )
                             }
                         }
                     }
@@ -660,7 +823,30 @@ open class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun AppRow(app: CatalogApp, installed: Boolean, installedAt: Long? = null) {
+    private fun UninstallButton(
+        enabled: Boolean,
+        onClick: () -> Unit,
+        label: String = "卸载",
+        colors: ButtonColors = ButtonDefaults.textButtonColors(),
+        modifier: Modifier = Modifier.width(52.dp)
+    ) {
+        TextButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = modifier,
+            colors = colors,
+            contentPadding = PaddingValues(horizontal = 8.dp)
+        ) { Text(label) }
+    }
+
+    @Composable
+    private fun AppRow(
+        app: CatalogApp,
+        installed: Boolean,
+        installedAt: Long? = null,
+        selected: Boolean = false,
+        onSelect: ((Boolean) -> Unit)? = null
+    ) {
         val bitmap by produceState<Bitmap?>(null, app.iconUrl) {
             value = null
             if (app.iconUrl.isNotBlank()) value = withContext(Dispatchers.IO) { fetchIcon(app.iconUrl) }
@@ -670,13 +856,52 @@ open class MainActivity : ComponentActivity() {
             Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val icon = bitmap
-            if (icon != null) {
-                Image(icon.asImageBitmap(), contentDescription = null, Modifier.size(36.dp).clip(shape))
+            val iconSelection = if (onSelect != null && installed && app.id != packageName) {
+                Modifier.combinedClickable(
+                    enabled = !busy,
+                    role = Role.Checkbox,
+                    onClickLabel = if (selected) "取消勾选" else "勾选",
+                    onClick = { onSelect(!selected) }
+                ).semantics {
+                    contentDescription = app.name
+                    toggleableState = if (selected) ToggleableState.On else ToggleableState.Off
+                }
             } else {
-                Surface(Modifier.size(36.dp), shape = shape, color = MaterialTheme.colorScheme.secondaryContainer) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(app.name.take(1), style = MaterialTheme.typography.labelLarge)
+                Modifier
+            }
+            Box(
+                Modifier.size(if (onSelect != null) 48.dp else 36.dp).then(iconSelection),
+                contentAlignment = Alignment.Center
+            ) {
+                val icon = bitmap
+                if (icon != null) {
+                    Image(icon.asImageBitmap(), contentDescription = null, Modifier.size(36.dp).clip(shape))
+                } else {
+                    Surface(Modifier.size(36.dp), shape = shape, color = MaterialTheme.colorScheme.secondaryContainer) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(app.name.take(1), style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+                if (onSelect != null && installed && app.id != packageName) {
+                    Box(Modifier.align(Alignment.TopEnd).size(24.dp), contentAlignment = Alignment.Center) {
+                        val colors = MaterialTheme.colorScheme
+                        val accent = if (busy) colors.outline else colors.primary
+                        Canvas(Modifier.size(16.dp)) {
+                            drawCircle(if (selected) accent else colors.surface)
+                            if (selected) {
+                                val joint = Offset(size.width * 0.43f, size.height * 0.65f)
+                                val checkColor = if (busy) colors.surface else colors.onPrimary
+                                drawLine(checkColor, Offset(size.width * 0.27f, size.height * 0.49f),
+                                    joint, strokeWidth = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                                drawLine(checkColor, joint, Offset(size.width * 0.74f, size.height * 0.34f),
+                                    strokeWidth = 1.5.dp.toPx(), cap = StrokeCap.Round)
+                            } else {
+                                val strokeWidth = 1.5.dp.toPx()
+                                drawCircle(accent, radius = size.minDimension / 2 - strokeWidth / 2,
+                                    style = Stroke(strokeWidth))
+                            }
+                        }
                     }
                 }
             }
@@ -700,15 +925,14 @@ open class MainActivity : ComponentActivity() {
                 FilledTonalButton(onClick = { open(app) }, enabled = !busy,
                     modifier = Modifier.width(56.dp), contentPadding = buttonPadding) { Text("打开") }
                 if (app.id != packageName) {
-                    TextButton(onClick = { uninstall(app) }, enabled = !busy,
-                        modifier = Modifier.width(52.dp), contentPadding = buttonPadding) { Text("卸载") }
+                    UninstallButton(onClick = { uninstall(app) }, enabled = !busy)
                 }
             } else if (installedAt == null) {
                 FilledTonalButton(onClick = { install(app) }, enabled = !busy,
                     modifier = Modifier.width(56.dp), contentPadding = buttonPadding) { Text("安装") }
             }
         }
-        HorizontalDivider(Modifier.padding(start = 58.dp, end = 12.dp))
+        HorizontalDivider(Modifier.padding(start = if (onSelect != null) 70.dp else 58.dp, end = 12.dp))
     }
 
     private data class Record(val app: CatalogApp, val date: Long)
