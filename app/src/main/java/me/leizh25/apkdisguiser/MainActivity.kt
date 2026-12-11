@@ -6,6 +6,8 @@ import android.content.pm.Signature
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.view.WindowManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -22,6 +24,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.*
@@ -65,6 +68,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.leizh25.apkdisguiser.ui.theme.APKTheme
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -100,11 +104,64 @@ open class MainActivity : ComponentActivity() {
     private var history by mutableStateOf(emptyList<String>())
     private var embedIcon by mutableStateOf(false)
     private companion object {
-
+        const val SHIZUKU_PERMISSION_REQUEST = 1
+        const val SHIZUKU_PERMISSION_DEBOUNCE_MS = 2_000L
         var requestingRoot by mutableStateOf(false)
     }
 
     private var rootGranted by mutableStateOf(false)
+    private var shizukuStatus by mutableStateOf(ShizukuStatus.Unavailable)
+    private var shizukuEnabled by mutableStateOf(true)
+    private var nextShizukuPermissionRequestAt = 0L
+    private val shizukuActive get() = shizukuEnabled && shizukuStatus == ShizukuStatus.Authorized
+    private val shizukuReceived = Shizuku.OnBinderReceivedListener { refreshShizukuStatus() }
+    private val shizukuDead = Shizuku.OnBinderDeadListener { refreshShizukuStatus() }
+    private val shizukuPermission = Shizuku.OnRequestPermissionResultListener { code, result ->
+        if (code == SHIZUKU_PERMISSION_REQUEST) {
+            refreshShizukuStatus()
+            if (result == PackageManager.PERMISSION_GRANTED) {
+                setShizukuMode(true)
+            } else {
+                message = "未获得 Shizuku 授权"
+            }
+        }
+    }
+
+    private fun refreshShizukuStatus() {
+        shizukuStatus = runCatching {
+            when {
+                !Shizuku.pingBinder() || Shizuku.isPreV11() -> ShizukuStatus.Unavailable
+                Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> ShizukuStatus.Authorized
+                else -> ShizukuStatus.NeedsPermission
+            }
+        }.getOrDefault(ShizukuStatus.Unavailable)
+    }
+
+    private fun requestShizukuPermission() {
+        refreshShizukuStatus()
+        if (shizukuStatus == ShizukuStatus.Authorized) {
+            setShizukuMode(true)
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now < nextShizukuPermissionRequestAt) return
+        nextShizukuPermissionRequestAt = now + SHIZUKU_PERMISSION_DEBOUNCE_MS
+        message = "请授权Shizuku权限"
+        if (shizukuStatus == ShizukuStatus.Unavailable) return
+        try {
+            if (!Shizuku.shouldShowRequestPermissionRationale()) {
+                Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST)
+            }
+        } catch (exception: RuntimeException) {
+            android.util.Log.w("MainActivity", "无法请求 Shizuku 授权", exception)
+            refreshShizukuStatus()
+        }
+    }
+
+    private fun setShizukuMode(enabled: Boolean) {
+        shizukuEnabled = enabled
+        storage.edit().putBoolean("shizukuMode", enabled).apply()
+    }
 
     private fun setRootMode(enabled: Boolean) {
         rootGranted = enabled
@@ -123,7 +180,7 @@ open class MainActivity : ComponentActivity() {
             }
         }
     }
-    private var uninstallTarget by mutableStateOf<CatalogApp?>(null)
+    private var uninstallTarget by mutableStateOf<Pair<CatalogApp, PackageOperationMode>?>(null)
     private var systemUninstallIds = emptyList<String>()
     private var systemUninstallIndex = 0
     private var records by mutableStateOf(emptyList<Record>())
@@ -215,6 +272,7 @@ open class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         embedIcon = storage.getBoolean("embedIcon", false)
+        shizukuEnabled = storage.getBoolean("shizukuMode", true)
         if (savedInstanceState == null) {
             storage.edit().remove("permissionSelection").apply()
         }
@@ -232,6 +290,11 @@ open class MainActivity : ComponentActivity() {
             }
         }
         setContent { APKTheme(darkTheme = false) { Home() } }
+        if (!floatingSearch) {
+            Shizuku.addBinderReceivedListenerSticky(shizukuReceived)
+            Shizuku.addBinderDeadListener(shizukuDead)
+            Shizuku.addRequestPermissionResultListener(shizukuPermission)
+        }
         if (!floatingSearch) checkForUpdate(manual = false)
         if (!floatingSearch && savedInstanceState == null && Settings.canDrawOverlays(this)) {
             startFloatingButton(showMessage = false)
@@ -242,7 +305,18 @@ open class MainActivity : ComponentActivity() {
         super.onResume()
         rootGranted = storage.getBoolean("rootMode", false)
         embedIcon = storage.getBoolean("embedIcon", false)
+        shizukuEnabled = storage.getBoolean("shizukuMode", true)
+        refreshShizukuStatus()
         refresh()
+    }
+
+    override fun onDestroy() {
+        if (!floatingSearch) {
+            Shizuku.removeBinderReceivedListener(shizukuReceived)
+            Shizuku.removeBinderDeadListener(shizukuDead)
+            Shizuku.removeRequestPermissionResultListener(shizukuPermission)
+        }
+        super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -314,9 +388,12 @@ open class MainActivity : ComponentActivity() {
         }
         busy = true
         val data = JSONObject().put("id", app.id).put("name", app.name).put("icon", app.iconUrl).put("versionName", app.versionName)
-        val useRoot = storage.getBoolean("rootMode", false)
+        refreshShizukuStatus()
+        val mode = packageOperationMode()
         val includeIcon = embedIcon
-        if (!useRoot && Build.VERSION.SDK_INT >= 26 && !packageManager.canRequestPackageInstalls()) {
+        if (mode == PackageOperationMode.System && Build.VERSION.SDK_INT >= 26 &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
             storage.edit().putString("permissionSelection", data.toString()).apply()
             try {
                 permissionScreen.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, packageUri(packageName)))
@@ -339,8 +416,18 @@ open class MainActivity : ComponentActivity() {
 
                 data.put("certificate", certificate.toCharsString())
                 check(storage.edit().putString("pending", data.toString()).commit())
-                if (useRoot) {
-                    withContext(Dispatchers.IO) { RootPackages.install(apk) }
+                if (mode != PackageOperationMode.System) {
+                    if (mode == PackageOperationMode.Root) {
+                        withContext(Dispatchers.IO) { RootPackages.install(apk) }
+                    } else {
+                        withShizukuPackages(this@MainActivity) { service ->
+                            withContext(Dispatchers.IO) {
+                                ParcelFileDescriptor.open(apk, ParcelFileDescriptor.MODE_READ_ONLY).use {
+                                    service.install(it)
+                                }
+                            }
+                        }
+                    }
                     apk.delete()
                     refresh()
                     busy = false
@@ -377,8 +464,10 @@ open class MainActivity : ComponentActivity() {
     }
 
     private fun uninstall(app: CatalogApp) {
-        if (storage.getBoolean("rootMode", false)) {
-            uninstallTarget = app
+        refreshShizukuStatus()
+        val mode = packageOperationMode()
+        if (mode != PackageOperationMode.System) {
+            uninstallTarget = app to mode
             return
         }
         try {
@@ -388,7 +477,13 @@ open class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun uninstallSelected(apps: List<CatalogApp>, useRoot: Boolean) {
+    private fun packageOperationMode(): PackageOperationMode = when {
+        storage.getBoolean("rootMode", false) -> PackageOperationMode.Root
+        shizukuActive -> PackageOperationMode.Shizuku
+        else -> PackageOperationMode.System
+    }
+
+    private fun uninstallSelected(apps: List<CatalogApp>, mode: PackageOperationMode) {
         if (busy) return
         val ids = apps.map { it.id }.filter { it != packageName && installed(it) }
         if (ids.isEmpty()) {
@@ -397,11 +492,23 @@ open class MainActivity : ComponentActivity() {
             return
         }
         busy = true
-        if (useRoot) {
+        if (mode != PackageOperationMode.System) {
             lifecycleScope.launch {
                 try {
-                    uninstallInBackground(ids, RootPackages::uninstall)
+                    if (mode == PackageOperationMode.Root) {
+                        uninstallInBackground(ids, RootPackages::uninstall)
+                    } else {
+                        withShizukuPackages(this@MainActivity) { service ->
+                            uninstallInBackground(ids, service::uninstall)
+                        }
+                    }
                     showBatchUninstallResult(ids)
+                } catch (exception: CancellationException) {
+                    throw exception
+                } catch (exception: Exception) {
+                    android.util.Log.w("MainActivity", "批量卸载失败", exception)
+                    refreshShizukuStatus()
+                    message = "无法使用 Shizuku 批量卸载，请检查服务和授权"
                 } finally {
                     busy = false
                     refresh()
@@ -526,6 +633,7 @@ open class MainActivity : ComponentActivity() {
             )
         }
         var batchUninstallTargets by remember { mutableStateOf(emptyList<CatalogApp>()) }
+        val batchUninstallMode = packageOperationMode()
         if (batchUninstallTargets.isNotEmpty()) {
             AlertDialog(
                 onDismissRequest = { batchUninstallTargets = emptyList() },
@@ -533,7 +641,11 @@ open class MainActivity : ComponentActivity() {
                 text = {
                     Column {
                         Text("确定卸载选中的 ${batchUninstallTargets.size} 个应用？")
-                        if (!rootGranted) Text("系统会逐个要求确认卸载。")
+                        when (batchUninstallMode) {
+                            PackageOperationMode.Root -> Unit
+                            PackageOperationMode.Shizuku -> Text("将通过 Shizuku 一键卸载。")
+                            PackageOperationMode.System -> Text("系统会逐个要求确认卸载。")
+                        }
                         LazyColumn(Modifier.heightIn(max = 180.dp).padding(top = 8.dp)) {
                             items(batchUninstallTargets, key = { it.id }) { app ->
                                 Text(app.name, modifier = Modifier.padding(vertical = 4.dp))
@@ -548,12 +660,12 @@ open class MainActivity : ComponentActivity() {
                     TextButton(enabled = !busy, onClick = {
                         val targets = batchUninstallTargets
                         batchUninstallTargets = emptyList()
-                        uninstallSelected(targets, rootGranted)
+                        uninstallSelected(targets, batchUninstallMode)
                     }) { Text("卸载") }
                 }
             )
         }
-        uninstallTarget?.let { app ->
+        uninstallTarget?.let { (app, mode) ->
             AlertDialog(
                 onDismissRequest = { uninstallTarget = null },
                 title = { Text("确认卸载") },
@@ -567,7 +679,13 @@ open class MainActivity : ComponentActivity() {
                         busy = true
                         lifecycleScope.launch {
                             try {
-                                withContext(Dispatchers.IO) { RootPackages.uninstall(app.id) }
+                                if (mode == PackageOperationMode.Root) {
+                                    withContext(Dispatchers.IO) { RootPackages.uninstall(app.id) }
+                                } else {
+                                    withShizukuPackages(this@MainActivity) { service ->
+                                        withContext(Dispatchers.IO) { service.uninstall(app.id) }
+                                    }
+                                }
                                 message = "卸载成功"
                             } catch (exception: CancellationException) {
                                 throw exception
@@ -628,9 +746,12 @@ open class MainActivity : ComponentActivity() {
                 onDismissRequest = { showSettings = false },
                 title = { Text("设置") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Root 模式自动安装", Modifier.weight(1f))
+                            Text("Root权限一键安装与卸载", Modifier.weight(1f))
                             Switch(
                                 checked = rootGranted,
                                 enabled = !requestingRoot,
@@ -640,7 +761,16 @@ open class MainActivity : ComponentActivity() {
                             )
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("嵌入 APP 图标", Modifier.weight(1f))
+                            Text("Shizuku权限一键安装与卸载", Modifier.weight(1f))
+                            Switch(
+                                checked = shizukuActive,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) requestShizukuPermission() else setShizukuMode(false)
+                                }
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("空壳APP嵌入图标", Modifier.weight(1f))
                             Switch(checked = embedIcon, onCheckedChange = { checked ->
                                 embedIcon = checked
                                 storage.edit().putBoolean("embedIcon", checked).apply()
@@ -1008,5 +1138,7 @@ open class MainActivity : ComponentActivity() {
     }
 
     private data class Record(val app: CatalogApp, val date: Long)
+    private enum class ShizukuStatus { Unavailable, NeedsPermission, Authorized }
+    private enum class PackageOperationMode { Root, Shizuku, System }
     private enum class SearchStatus { Idle, Loading, Ready, Error }
 }

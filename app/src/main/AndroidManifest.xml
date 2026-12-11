@@ -38,6 +38,11 @@
             android:excludeFromRecents="true" android:taskAffinity="${applicationId}.floating"
             android:theme="@style/Theme.APK.Floating" android:windowSoftInputMode="adjustResize" />
         <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.apks"
             android:exported="false"
