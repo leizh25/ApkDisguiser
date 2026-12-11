@@ -17,6 +17,10 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.*
@@ -41,8 +45,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
@@ -493,6 +500,25 @@ open class MainActivity : ComponentActivity() {
         LaunchedEffect(selectableIds) {
             if (selectedIds.size != selected.size) selectedIds = ArrayList(selected)
         }
+        var recordToDelete by remember { mutableStateOf<Record?>(null) }
+        recordToDelete?.let { record ->
+            AlertDialog(
+                onDismissRequest = { recordToDelete = null },
+                title = { Text("删除安装记录") },
+                text = { Text("确定从列表删除「${record.app.name}」的安装记录？") },
+                dismissButton = {
+                    TextButton(onClick = { recordToDelete = null }) { Text("取消") }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        storage.edit().remove("record:${record.app.id}").apply()
+                        selectedIds = ArrayList(selectedIds - record.app.id)
+                        recordToDelete = null
+                        refresh()
+                    }) { Text("删除") }
+                }
+            )
+        }
         var batchUninstallTargets by remember { mutableStateOf(emptyList<CatalogApp>()) }
         if (batchUninstallTargets.isNotEmpty()) {
             AlertDialog(
@@ -762,7 +788,8 @@ open class MainActivity : ComponentActivity() {
                                     selected = id in selected,
                                     onSelect = { checked ->
                                         selectedIds = ArrayList(if (checked) selected + id else selected - id)
-                                    }
+                                    },
+                                    onDeleteRecord = { recordToDelete = record }
                                 )
                             }
                         }
@@ -845,15 +872,45 @@ open class MainActivity : ComponentActivity() {
         installed: Boolean,
         installedAt: Long? = null,
         selected: Boolean = false,
-        onSelect: ((Boolean) -> Unit)? = null
+        onSelect: ((Boolean) -> Unit)? = null,
+        onDeleteRecord: (() -> Unit)? = null
     ) {
         val bitmap by produceState<Bitmap?>(null, app.iconUrl) {
             value = null
             if (app.iconUrl.isNotBlank()) value = withContext(Dispatchers.IO) { fetchIcon(app.iconUrl) }
         }
         val shape = RoundedCornerShape(10.dp)
+        val deleteRecord by rememberUpdatedState(onDeleteRecord)
+        val recordActions = if (onDeleteRecord != null && !busy) {
+            val interactionSource = remember { MutableInteractionSource() }
+            Modifier.indication(interactionSource, ripple()).pointerInput(app.id, interactionSource) {
+                detectTapGestures(
+                    onPress = { position ->
+                        val press = PressInteraction.Press(position)
+                        interactionSource.emit(press)
+                        var released = false
+                        try {
+                            released = tryAwaitRelease()
+                        } finally {
+                            interactionSource.tryEmit(
+                                if (released) PressInteraction.Release(press) else PressInteraction.Cancel(press)
+                            )
+                        }
+                    },
+                    onLongPress = { deleteRecord?.invoke() }
+                )
+            }.semantics {
+                customActions = listOf(CustomAccessibilityAction("删除安装记录") {
+                    onDeleteRecord()
+                    true
+                })
+            }
+        } else {
+            Modifier
+        }
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+            Modifier.fillMaxWidth().heightIn(min = 60.dp).then(recordActions)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val iconSelection = if (onSelect != null && installed && app.id != packageName) {
@@ -861,6 +918,8 @@ open class MainActivity : ComponentActivity() {
                     enabled = !busy,
                     role = Role.Checkbox,
                     onClickLabel = if (selected) "取消勾选" else "勾选",
+                    onLongClickLabel = "删除安装记录",
+                    onLongClick = onDeleteRecord,
                     onClick = { onSelect(!selected) }
                 ).semantics {
                     contentDescription = app.name
