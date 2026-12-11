@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.view.WindowManager
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -223,9 +224,14 @@ open class MainActivity : ComponentActivity() {
         if (floatingSearch) {
             window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT)
         } else {
-            enableEdgeToEdge()
+            val lightBars = SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.BLACK)
+            enableEdgeToEdge(statusBarStyle = lightBars, navigationBarStyle = lightBars)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // 让三键导航也直接显示页面背景，去掉系统附加的半透明底色。
+                window.isNavigationBarContrastEnforced = false
+            }
         }
-        setContent { APKTheme { Home() } }
+        setContent { APKTheme(darkTheme = false) { Home() } }
         if (!floatingSearch) checkForUpdate(manual = false)
         if (!floatingSearch && savedInstanceState == null && Settings.canDrawOverlays(this)) {
             startFloatingButton(showMessage = false)
@@ -690,20 +696,27 @@ open class MainActivity : ComponentActivity() {
                 confirmButton = { TextButton(onClick = { showSettings = false }) { Text("完成") } }
             )
         }
+        val pageBackground = MaterialTheme.colorScheme.background
         Scaffold(
             modifier = if (floatingSearch) Modifier.fillMaxWidth().heightIn(min = 250.dp, max = 450.dp) else Modifier,
+            containerColor = pageBackground,
             topBar = {
-                TopAppBar(title = { Text(if (floatingSearch) "搜索应用" else "APK 伪装器") }, actions = {
-                    if (floatingSearch) {
-                        TextButton(onClick = { finish() }) { Text("关闭") }
-                    } else {
-                        TextButton(onClick = { keyboard?.hide(); showSettings = true }) { Text("设置") }
+                TopAppBar(
+                    title = { Text(if (floatingSearch) "搜索应用" else "APK 伪装器") },
+                    expandedHeight = if (floatingSearch) TopAppBarDefaults.TopAppBarExpandedHeight else 52.dp,
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = pageBackground),
+                    actions = {
+                        if (floatingSearch) {
+                            TextButton(onClick = { finish() }) { Text("关闭") }
+                        } else {
+                            TextButton(onClick = { keyboard?.hide(); showSettings = true }) { Text("设置") }
+                        }
                     }
-                })
+                )
             },
         ) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
-                if (!floatingSearch) PrimaryTabRow(selectedTabIndex = tab) {
+                if (!floatingSearch) PrimaryTabRow(selectedTabIndex = tab, containerColor = pageBackground) {
                     Tab(tab == 0, { selectedTab = 0 }, text = { Text("搜索应用") })
                     Tab(tab == 1, { selectedTab = 1 }, text = { Text("安装记录") })
                 }
